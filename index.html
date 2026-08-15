@@ -225,7 +225,7 @@
   <footer>
     <span id="txtFooter1">此練習需要麥克風權限以偵測音高。若在對話框內的預覽無法要求權限，請下載此 HTML 檔案後直接用瀏覽器開啟。</span><br>
     <span id="txtFooter2">台灣合唱音樂中心製作 · Harmony Ears</span><br>
-    <span style="opacity:.5;"><span id="txtVersionPrefix">App 版本：</span>v2.5</span>
+    <span style="opacity:.5;"><span id="txtVersionPrefix">App 版本：</span>v2.6</span>
   </footer>
 
 </div>
@@ -317,7 +317,7 @@ const I18N = {
     legendVoiceOk: 'Your pitch (within ±6¢ = green)', legendVoiceBad: 'Your pitch (outside ±6¢ = red)',
     noteText: 'Thick lines = the reference tones (root / fifth / third target). Your live pitch trace shows <b>green</b> when within ±6 cents of the third target, <b>red</b> when outside it, so you can judge intonation by color alone. Once listening starts, the accompaniment is muted by default so the mic can detect clearly; if you wear headphones (so the mic won\'t pick up the accompaniment), you can choose to sing along: <b>Play Triad</b> sounds the full root+third+fifth chord; <b>Play Third</b> plays only the third as a reference tone — the two switches are independent, use either or both. All tones are pure sine waves with no added harmonics.',
     footerLine1: 'This exercise needs microphone access to detect pitch. If the in-chat preview can\'t request permission, download this HTML file and open it directly in a browser.',
-    footerLine2: 'Produced by Taiwan Choral Music Center · Ray Chu for Harmony Ears',
+    footerLine2: 'Produced by Taiwan Choral Music Center · Harmony Ears',
     versionPrefix: 'App Version: ',
     langBtn: '中文',
     chartRootLabel: 'Root', chartFifthLabel: 'Fifth +2¢',
@@ -348,7 +348,7 @@ let state = {
   audioCtx:null, nodes:{}, freqs:null,
   running:false, listening:false,
   micStream:null, analyser:null, micSource:null,
-  rafId:null, lastProcess:0, missCount:0, lastGoodPoint:null, centsHistory:[],
+  rafId:null, lastProcess:0, missCount:0, lastGoodPoint:null, centsHistory:[], jumpCandidate:null,
   trace:[], reveal:{root:false,fifth:false,third:false},
   inTuneStreak:0,
   chordAudible:false, thirdAudible:false, replayTone:null, chordThirdTone:null,
@@ -458,9 +458,16 @@ function setMicStatus(text, kind){
 }
 
 /* ---------- Audio helpers ---------- */
-function ensureAudioCtx(){
+async function ensureAudioCtx(){
   if(!state.audioCtx){ state.audioCtx = new (window.AudioContext||window.webkitAudioContext)(); }
-  if(state.audioCtx.state==='suspended') state.audioCtx.resume();
+  // IMPORTANT: actually await resume() before returning. On mobile browsers this can take
+  // anywhere from a few ms to a few hundred ms — if the caller schedules playback against
+  // ctx.currentTime right after firing resume() without waiting, the scheduled start times can
+  // land in the past by the time the context is truly running, and that audio silently never
+  // plays. This was the cause of "first playback after opening the app has no sound."
+  if(state.audioCtx.state==='suspended'){
+    try{ await state.audioCtx.resume(); }catch(e){ /* ignore — we still try to play below */ }
+  }
   // Mobile browsers (iOS Safari, some Android WebViews) sometimes leave audio
   // output silent even after resume() reports "running" — resume() alone can
   // resolve without truly unlocking the speaker. Playing a real, immediately-
@@ -516,9 +523,18 @@ function currentRootFreq(){
 let pendingTimers = [];
 function clearTimers(){ pendingTimers.forEach(id=>clearTimeout(id)); pendingTimers=[]; }
 
-function startSequence(){
+async function startSequence(){
   stopAll();
-  const ctx = ensureAudioCtx();
+  const ctx = await ensureAudioCtx();
+  // Request the microphone as early as possible — right when "Start" is pressed —
+  // rather than waiting until the demo finishes. On mobile browsers (notably iOS
+  // Safari), the audio *output* session often stays in a restricted/quiet mode
+  // until the page has requested microphone input at least once; only after that
+  // does playback reliably come through the speaker at full volume. We don't
+  // start pitch detection yet (that still waits until after the demo, so it
+  // doesn't pick up the demo tones) — we just acquire and hold the stream so the
+  // system's audio session is fully "awake" before we schedule any playback.
+  await ensureMicStream();
   state.trace=[];
   state.reveal={root:false,fifth:false,third:false};
   state.inTuneStreak=0;
@@ -592,9 +608,9 @@ function setToggleLabel(id, on, offText, onText){
   el.classList.toggle('on', on);
 }
 
-function toggleChord(){
+async function toggleChord(){
   if(!state.running || !state.nodes || !state.freqs) return;
-  const ctx = ensureAudioCtx();
+  const ctx = await ensureAudioCtx();
   const tAudio = ctx.currentTime+0.03;
   state.chordAudible = !state.chordAudible;
   const targetRootFifth = state.chordAudible ? 0.15 : 0.0001;
@@ -619,9 +635,9 @@ function toggleChord(){
   setToggleLabel('btnChordToggle', state.chordAudible, t('chordOff'), t('chordOn'));
 }
 
-function toggleThird(){
+async function toggleThird(){
   if(!state.running || !state.freqs) return;
-  const ctx = ensureAudioCtx();
+  const ctx = await ensureAudioCtx();
   state.thirdAudible = !state.thirdAudible;
   if(state.thirdAudible){
     const t0 = ctx.currentTime+0.03;
@@ -676,6 +692,22 @@ function toggleMic(){
     startListening();
   }
 }
+async function ensureMicStream(){
+  // Acquire (or reuse) the mic stream without setting up the analyser/pitch-detection
+  // loop — used both for the early "wake the audio session up" call in startSequence()
+  // and by startListening() itself, so permission is only ever requested once per session.
+  if(state.micStream && state.micStream.getAudioTracks().some(tr=>tr.readyState==='live')){
+    return state.micStream;
+  }
+  try{
+    const stream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false, noiseSuppression:false, autoGainControl:false}});
+    state.micStream = stream;
+    return stream;
+  }catch(err){
+    state.micStream = null;
+    return null;
+  }
+}
 async function startListening(){
   if(state.listening) return;
   // Optimistic UI: flip the toggle to "on" (square) the instant listening is
@@ -683,9 +715,9 @@ async function startListening(){
   // click — rather than waiting for the async permission grant to resolve.
   setToggleLabel('btnMicToggle', true, t('micOff'), t('micOn'));
   try{
-    const stream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false, noiseSuppression:false, autoGainControl:false}});
-    state.micStream = stream;
-    const ctx = ensureAudioCtx();
+    const stream = await ensureMicStream();
+    if(!stream) throw new Error('no mic stream');
+    const ctx = await ensureAudioCtx();
     const src = ctx.createMediaStreamSource(stream);
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 2048;
@@ -699,6 +731,7 @@ async function startListening(){
     state.missCount = 0;
     state.lastGoodPoint = null;
     state.centsHistory = [];
+    state.jumpCandidate = null;
     loopPitch(performance.now());
   }catch(err){
     setMicStatus(t('micDenied'), 'err');
@@ -812,15 +845,51 @@ function loopPitch(ts){
   }
 
   const GRACE = 12; // allow up to ~480ms of dropped frames before treating as a real gap
+  const JUMP_THRESHOLD = 80;   // cents — a reading this far from the last confirmed pitch is treated as suspect
+  const JUMP_CLARITY_MIN = 0.42; // suspect jumps need a much cleaner NSDF peak than the normal 0.22 floor
+  const JUMP_CONFIRM_FRAMES = 3; // ...and must repeat this many consecutive frames before we trust it
+
   if(point.voiced){
-    state.missCount = 0;
-    state.lastGoodPoint = point;
+    const isBigJump = state.lastGoodPoint && Math.abs(point.cents - state.lastGoodPoint.cents) > JUMP_THRESHOLD;
+    if(isBigJump){
+      // Real voices on noisier/farther mics (e.g. an iMac's built-in mic vs. a phone held close)
+      // occasionally produce a brief, noise-driven octave/rumble misread between syllables or on a
+      // breath. A single stray frame shouldn't be allowed to yank the reading around, so a big jump
+      // has to (a) show unusually clean periodicity and (b) repeat for a few consecutive frames
+      // before we treat it as a real pitch change rather than noise. Until confirmed, we just hold
+      // the last trusted pitch — same as bridging a dropout.
+      const candidate = state.jumpCandidate;
+      const matchesCandidate = candidate && Math.abs(point.cents - candidate.cents) < 40;
+      if(clarity >= JUMP_CLARITY_MIN && matchesCandidate){
+        candidate.streak++;
+        candidate.cents = point.cents; candidate.freq = point.freq;
+      } else if(clarity >= JUMP_CLARITY_MIN){
+        state.jumpCandidate = { cents:point.cents, freq:point.freq, streak:1 };
+      } else {
+        state.jumpCandidate = null;
+      }
+      if(state.jumpCandidate && state.jumpCandidate.streak >= JUMP_CONFIRM_FRAMES){
+        state.missCount = 0;
+        state.lastGoodPoint = point;
+        state.jumpCandidate = null;
+      } else if(state.lastGoodPoint && state.missCount < GRACE){
+        state.missCount++;
+        point = state.lastGoodPoint; // hold last trusted pitch while the jump is unconfirmed
+      } else {
+        state.missCount++;
+      }
+    } else {
+      state.missCount = 0;
+      state.lastGoodPoint = point;
+      state.jumpCandidate = null;
+    }
   } else if(state.lastGoodPoint && state.missCount < GRACE){
     state.missCount++;
     point = state.lastGoodPoint; // bridge brief dropout with the last confident pitch
   } else {
     state.missCount++;
     state.lastGoodPoint = null;
+    state.jumpCandidate = null;
   }
 
   // Median-of-3 smoothing: suppresses single-frame outlier spikes (common with
